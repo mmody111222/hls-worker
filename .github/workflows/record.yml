@@ -13,11 +13,20 @@ on:
         description: 'Wait mode'
         required: false
         default: '0'
+      retry:
+        description: 'Internal retry counter (do not set)'
+        required: false
+        default: '0'
 
 jobs:
   record:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    # Needed so the job can re-dispatch itself on a fresh runner when the
+    # platform blocks this runner's IP (see the last step).
+    permissions:
+      actions: write
+      contents: read
     env:
       # The bot token is a secret, never a dispatch input: dispatch inputs are
       # visible in the Actions UI of this public repo. Add BOT_TOKEN under
@@ -76,3 +85,41 @@ jobs:
           [ -n "$CHAT" ] && echo "::add-mask::$CHAT"
           [ -n "$MODEL" ] && echo "::add-mask::$MODEL"
           python uploader.py "$MODEL" "$CHAT"
+
+      - name: Retry on a fresh runner when the platform blocked this IP
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETRY_INPUT: ${{ inputs.retry }}
+        run: |
+          set +e
+          CHAT="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
+          MODEL="$(jq -r '.inputs.model // empty' "$GITHUB_EVENT_PATH")"
+          WATCH="$(jq -r '.inputs.watch_mode // empty' "$GITHUB_EVENT_PATH")"
+          [ -n "$CHAT" ] && echo "::add-mask::$CHAT"
+          [ -n "$MODEL" ] && echo "::add-mask::$MODEL"
+
+          if ls recordings_data/recordings/*.mp4 >/dev/null 2>&1; then
+            echo "A recording file exists; nothing to retry."
+            exit 0
+          fi
+          # Only a platform block (403) is worth another runner: a stream that is
+          # really offline must not spawn extra runs.
+          if ! grep -qiE "403 forbidden|server returned 403|access denied" recordings_data/recordings/*.log 2>/dev/null; then
+            echo "No 403 block in the recorder log; not retrying."
+            exit 0
+          fi
+          # Accept only a plain non-negative integer from the input.
+          case "${RETRY_INPUT:-0}" in
+            ''|*[!0-9]*) RETRY=0 ;;
+            *) RETRY="$RETRY_INPUT" ;;
+          esac
+          if [ "$RETRY" -ge 2 ]; then
+            echo "Already retried twice on fresh runners; giving up."
+            exit 0
+          fi
+          NEXT=$(( RETRY + 1 ))
+          echo "Platform blocked this runner (403). Re-dispatching on a fresh runner, attempt $NEXT."
+          gh workflow run record.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f model="$MODEL" -f chat_id="$CHAT" -f watch_mode="$WATCH" -f retry="$NEXT" \
+            || echo "::warning::Could not re-dispatch the workflow (token without actions:write?)"
