@@ -24,6 +24,10 @@ jobs:
       # Settings -> Secrets and variables -> Actions before dispatching.
       BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
       PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+      # Live bot worker. The recorder posts the finished link to /api/archive/add,
+      # polls /api/record/signal for Stop & Save, and calls /api/record/continue
+      # here, so this must be the same host that serves the Telegram webhook.
+      WORKER_URL: https://savelink.emailsaty.workers.dev
     steps:
       - name: Mask inputs
         run: |
