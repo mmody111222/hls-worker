@@ -783,13 +783,18 @@ def notify_telegram(bot_token: str, chat_id: int | str, text: str, download_url:
 
 
 class RecordingJob:
-    def __init__(self, platform: str, identifier: str, stream_url: str, chat_id: int | str, bot_token: str = "", watch_mode: bool = False):
+    def __init__(self, platform: str, identifier: str, stream_url: str, chat_id: int | str, bot_token: str = "", watch_mode: bool = False, raw_target: str = ""):
         self.platform = platform
         self.identifier = identifier
         self.stream_url = stream_url
         self.chat_id = chat_id
         self.bot_token = bot_token
         self.watch_mode = watch_mode
+        # The target exactly as it was dispatched. The Worker may key the stop
+        # flag by the dispatched value (a share URL) instead of the identifier we
+        # resolved, so poll both: a stop that cannot be matched is a stop that
+        # never happens.
+        self.raw_target = raw_target
         self.start_time = time.time()
         self.job_created_at = self.start_time
         self.auto_split_triggered = False
@@ -809,13 +814,19 @@ class RecordingJob:
     def start(self):
         self.thread.start()
 
+    def _stop_poll_targets(self) -> list[str]:
+        """Every key the Worker might have stored the stop flag under."""
+        targets: list[str] = []
+        for value in (self.identifier, self.identifier.strip("_"), self.raw_target, self.stream_url):
+            for candidate in (value or "", (value or "").strip().lower()):
+                if candidate and candidate not in targets:
+                    targets.append(candidate)
+        return targets
+
     def _poll_remote_stop(self):
         """Polls Cloudflare Worker signal to gracefully stop when user clicks Stop in Telegram."""
         worker_base = os.getenv("WORKER_URL", "https://savelink.hudhaifa-bio.workers.dev").rstrip("/")
-        targets = [self.identifier]
-        clean_id = self.identifier.strip("_")
-        if clean_id and clean_id not in targets:
-            targets.append(clean_id)
+        targets = self._stop_poll_targets()
 
         while not self.stop_requested and (self.process is None or self.process.poll() is None):
             for tgt in targets:
@@ -891,10 +902,7 @@ class RecordingJob:
     def _check_remote_stop_once(self) -> bool:
         """One Worker stop-signal check (the poll thread ends with the process)."""
         worker_base = os.getenv("WORKER_URL", "https://savelink.hudhaifa-bio.workers.dev").rstrip("/")
-        targets = [self.identifier]
-        clean_id = self.identifier.strip("_")
-        if clean_id and clean_id not in targets:
-            targets.append(clean_id)
+        targets = self._stop_poll_targets()
         for tgt in targets:
             try:
                 poll_url = f"{worker_base}/api/record/signal?target={urllib.parse.quote(tgt)}"
@@ -1689,7 +1697,7 @@ def start_recording(model_or_url: str, chat_id: int | str, bot_token: str = "") 
         if identifier in active_jobs:
             return {"ok": False, "error": f"التسجيل قيد العمل بالفعل لـ: {identifier}"}
 
-        job = RecordingJob(platform, identifier, stream_url, chat_id, bot_token)
+        job = RecordingJob(platform, identifier, stream_url, chat_id, bot_token, raw_target=model_or_url)
         active_jobs[identifier] = job
         job.start()
 
@@ -1748,7 +1756,7 @@ if __name__ == "__main__":
         stream_url = cli_target
 
     print(f"Starting CLI recording for {identifier} on {platform} (chat_id: {cli_chat}, watch_mode: {cli_watch})...", flush=True)
-    cli_job = RecordingJob(platform, identifier, stream_url, cli_chat, cli_token, watch_mode=cli_watch)
+    cli_job = RecordingJob(platform, identifier, stream_url, cli_chat, cli_token, watch_mode=cli_watch, raw_target=cli_target)
 
     def _sig_handler(sig, frame):
         print("\nInterrupt received, stopping recording and uploading...", flush=True)
