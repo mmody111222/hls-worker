@@ -37,6 +37,31 @@ RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_RECORD_SECONDS = int(os.getenv("MAX_RECORD_SECONDS", str(5 * 3600 + 20 * 60)))
 MAX_RECORD_BYTES = int(os.getenv("MAX_RECORD_BYTES", str(int(5.5 * 1024 * 1024 * 1024))))
 
+# Grace window after a live ends: the creator often drops and comes back a few
+# minutes later, so the session stays open instead of delivering a file that
+# stops mid-show. If the live returns inside the window the new segment is
+# recorded separately and merged into the same recording.
+LIVE_GRACE_SECONDS = int(os.getenv("LIVE_GRACE_SECONDS", "300"))
+LIVE_GRACE_POLL_SECONDS = int(os.getenv("LIVE_GRACE_POLL_SECONDS", "15"))
+LIVE_GRACE_MAX_RESUMES = int(os.getenv("LIVE_GRACE_MAX_RESUMES", "10"))
+# Resume segments live in a subfolder: uploader.py globs recordings/*.mp4 and
+# must never pick a half-merged part up as a finished recording.
+PARTS_DIR = RECORDINGS_DIR / "parts"
+
+
+def _probe_duration(path: Path) -> float:
+    """Media duration in seconds, or 0 when it cannot be read."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return float((result.stdout or "").strip() or 0)
+    except Exception:
+        return 0.0
+
 # Active recording jobs: identifier -> RecordingJob
 active_jobs: Dict[str, "RecordingJob"] = {}
 jobs_lock = threading.Lock()
@@ -769,6 +794,8 @@ class RecordingJob:
         self.job_created_at = self.start_time
         self.auto_split_triggered = False
         self.stop_requested = False
+        # Seconds spent idle inside a grace window, subtracted from the reported duration.
+        self.grace_idle_seconds = 0.0
         self._stop_lock = threading.Lock()
         self.process: Optional[subprocess.Popen] = None
         
@@ -831,6 +858,182 @@ class RecordingJob:
         self.auto_split_triggered = True
         self.stop()
         return True
+
+    def _tiktok_ffmpeg_cmd(self, stream_url: str, out_path: Path) -> list:
+        """ffmpeg pull command for a TikTok Webcast FLV/HLS stream."""
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        hdrs = "Referer: https://www.tiktok.com/\r\n"
+        return [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel", "info",
+            "-user_agent", ua,
+            "-headers", hdrs,
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-i", stream_url,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(out_path),
+        ]
+
+    def _live_stream_now(self) -> Tuple[Optional[str], str]:
+        """Re-resolves the target while a grace window is open."""
+        if self.platform == "tiktok":
+            info = resolve_tiktok_stream(self.identifier)
+            if info.get("ok") and info.get("stream_url"):
+                return info["stream_url"], "live"
+            return None, info.get("room_status", "offline")
+        return None, "unknown"
+
+    def _check_remote_stop_once(self) -> bool:
+        """One Worker stop-signal check (the poll thread ends with the process)."""
+        worker_base = os.getenv("WORKER_URL", "https://savelink.hudhaifa-bio.workers.dev").rstrip("/")
+        targets = [self.identifier]
+        clean_id = self.identifier.strip("_")
+        if clean_id and clean_id not in targets:
+            targets.append(clean_id)
+        for tgt in targets:
+            try:
+                poll_url = f"{worker_base}/api/record/signal?target={urllib.parse.quote(tgt)}"
+                req = urllib.request.Request(poll_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode())
+                    if data.get("stop"):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def _wait_for_live_return(self) -> Tuple[Optional[str], str]:
+        """Polls for LIVE_GRACE_SECONDS; returns the new stream URL when the live is back."""
+        deadline = time.time() + LIVE_GRACE_SECONDS
+        status = "offline"
+        while time.time() < deadline:
+            slept = 0
+            while slept < LIVE_GRACE_POLL_SECONDS and time.time() < deadline:
+                if self.stop_requested:
+                    return None, "stopped"
+                time.sleep(1)
+                slept += 1
+                self.grace_idle_seconds += 1
+            if self.stop_requested:
+                return None, "stopped"
+            if self._check_remote_stop_once():
+                logger.info(f"Stop signal received during the grace window for {self.identifier}.")
+                self.stop_requested = True
+                return None, "stopped"
+            stream_url, status = self._live_stream_now()
+            if stream_url:
+                return stream_url, "live"
+        return None, status
+
+    def _grace_resume_tiktok(self, log_path: Path) -> None:
+        """Keeps the TikTok session open for LIVE_GRACE_SECONDS after the live ends.
+
+        If the creator comes back inside the window, the new segment is recorded
+        to a part file and merged into the same recording, so the user gets one
+        continuous file instead of a cut-short one plus a second file.
+        """
+        if self.stop_requested or self.auto_split_triggered:
+            return
+        if not self.output_path.exists() or self.output_path.stat().st_size < 50 * 1024:
+            return
+
+        grace_min = max(1, round(LIVE_GRACE_SECONDS / 60))
+        notify_telegram(
+            self.bot_token,
+            self.chat_id,
+            f"⏸️ <b>اللايف قفل مؤقتاً.</b>\n\n"
+            f"👤 <b>الحساب:</b> <code>{self.identifier}</code>\n"
+            f"⏳ بستنى <b>{grace_min} دقايق</b> — لو رجعت هكمّل نفس التسجيل، ولو مقفلتش هبعتلك التسجيل زي ما هو.",
+        )
+
+        parts: list[Path] = []
+        resumes = 0
+        while resumes < LIVE_GRACE_MAX_RESUMES and not self.stop_requested and not self.auto_split_triggered:
+            resumed_url, status = self._wait_for_live_return()
+            if not resumed_url:
+                logger.info(f"Grace window closed for {self.identifier} (status={status}).")
+                break
+            resumes += 1
+            try:
+                PARTS_DIR.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            part_path = PARTS_DIR / f"{self.filename}.grace{resumes}.mp4"
+            logger.info(f"{self.identifier} is back live; appending segment {resumes} -> {part_path.name}")
+            notify_telegram(
+                self.bot_token,
+                self.chat_id,
+                "🟢 <b>رجعت للبث!</b> جاري استكمال نفس التسجيل من حيث وقف…",
+            )
+            self._run_with_watchdog(self._tiktok_ffmpeg_cmd(resumed_url, part_path), log_path, startup_timeout=35)
+            if part_path.exists() and part_path.stat().st_size > 10 * 1024:
+                parts.append(part_path)
+            else:
+                try:
+                    part_path.unlink()
+                except Exception:
+                    pass
+                logger.warning(f"Resume segment {resumes} for {self.identifier} produced no data.")
+
+        if parts:
+            self._merge_grace_parts(parts)
+
+    def _merge_grace_parts(self, parts: list[Path]) -> None:
+        """Joins the original recording and the resume segments into one MP4."""
+        list_path = PARTS_DIR / f"{self.filename}.concat.txt"
+        merged_path = PARTS_DIR / f"{self.filename}.merged.mp4"
+        base_duration = _probe_duration(self.output_path)
+        try:
+            with open(list_path, "w", encoding="utf-8") as handle:
+                for part in [self.output_path, *parts]:
+                    quoted = str(part).replace("'", "'\\''")
+                    handle.write(f"file '{quoted}'\n")
+            result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel", "error",
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", str(list_path),
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    str(merged_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1800,
+            )
+            merged_duration = _probe_duration(merged_path) if merged_path.exists() else 0.0
+            if result.returncode != 0 or merged_duration < max(1.0, base_duration + 1.0):
+                logger.warning(
+                    f"Grace merge for {self.identifier} failed (rc={result.returncode}, "
+                    f"base={base_duration:.0f}s, merged={merged_duration:.0f}s); keeping the original file. "
+                    f"ffmpeg: {(result.stderr or '')[-300:]}"
+                )
+                return
+            merged_path.replace(self.output_path)
+            logger.info(
+                f"Merged {len(parts)} resume segment(s) into {self.output_path.name} ({merged_duration:.0f}s)."
+            )
+        except Exception as exc:
+            logger.warning(f"Grace merge error for {self.identifier}: {exc}")
+        finally:
+            for leftover in [list_path, *parts]:
+                try:
+                    leftover.unlink()
+                except Exception:
+                    pass
+            try:
+                merged_path.unlink()
+            except Exception:
+                pass
 
     def stop(self):
         self.stop_requested = True
@@ -1120,24 +1323,7 @@ class RecordingJob:
             if tt_info.get("ok"):
                 stream_url = tt_info["stream_url"]
                 logger.info(f"TikTok live resolved for {self.identifier}: {stream_url}")
-                ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-                hdrs = "Referer: https://www.tiktok.com/\r\n"
-                cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel", "info",
-                    "-user_agent", ua,
-                    "-headers", hdrs,
-                    "-reconnect", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5",
-                    "-i", stream_url,
-                    "-c", "copy",
-                    "-movflags", "+faststart",
-                    str(self.output_path),
-                ]
-                self._run_with_watchdog(cmd, log_path, startup_timeout=35)
+                self._run_with_watchdog(self._tiktok_ffmpeg_cmd(stream_url, self.output_path), log_path, startup_timeout=35)
             else:
                 cb_room_status = "offline"
 
@@ -1323,6 +1509,11 @@ class RecordingJob:
                 except Exception as e:
                     logger.warning(f"streamlink direct recording error: {e}")
 
+        # Step 5: TikTok grace window — when the creator drops the live, wait
+        # LIVE_GRACE_SECONDS for her to come back and continue the same file.
+        if self.platform == "tiktok":
+            self._grace_resume_tiktok(log_path)
+
         # Job completed or stopped
         with jobs_lock:
             if self.identifier in active_jobs:
@@ -1390,7 +1581,7 @@ class RecordingJob:
         size_bytes = self.output_path.stat().st_size
         size_mb = size_bytes / (1024 * 1024)
         size_str = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
-        duration_sec = max(1, int(time.time() - self.start_time))
+        duration_sec = max(1, int(time.time() - self.start_time - self.grace_idle_seconds))
         hours, rem = divmod(duration_sec, 3600)
         minutes, seconds = divmod(rem, 60)
         duration_str = f"{hours}h {minutes}m {seconds}s" if hours else f"{minutes}m {seconds}s"
