@@ -1552,15 +1552,21 @@ class RecordingJob:
 
         if not file_exists:
             _clear_worker_signal()
+            log_text = ""
             log_tail = ""
             if log_path.exists():
                 try:
-                    log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-2000:].lower()
+                    log_text = log_path.read_text(encoding="utf-8", errors="ignore").lower()
+                    log_tail = log_text[-2000:]
                     logger.info(f"Recorder log tail for {self.identifier}:\n{log_tail[-800:]}")
                 except Exception:
                     pass
 
-            if "403 forbidden" in log_tail or "access denied" in log_tail:
+            # The block appears early in the log (the watchdog kills the pull as soon
+            # as it sees it), so the whole log has to be checked, not just the tail:
+            # looking at the tail alone missed it and sent a false "failed" alert
+            # while record.yml was already re-dispatching on a fresh runner.
+            if "403 forbidden" in log_text or "server returned 403" in log_text or "access denied" in log_text:
                 err_reason = "تم حظر الاتصال بسيرفر البث (HTTP 403 CDN Block)"
             elif cb_room_status == "private" or "private show" in log_tail or "room is private" in log_tail:
                 err_reason = "في عرض خاص مستمر (Private Show / PVT) ولم يعد للبث العام خلال فترة الانتظار"
@@ -1658,7 +1664,8 @@ class RecordingJob:
                 f"👤 <b>الحساب:</b> <code>{self.identifier}</code>\n"
                 f"⏱️ <b>المدة:</b> {duration_str}\n"
                 f"📦 <b>الحجم:</b> {size_str}\n"
-                f"📁 <b>اسم الملف:</b> <code>{self.filename}</code>{cont_note}"
+                f"📁 <b>اسم الملف:</b> <code>{self.filename}</code>\n"
+                f"⏳ <i>الرفع فشل مؤقتاً، وجاري إعادة المحاولة الآن — هتوصلك رسالة بالرابط أول ما ينجح.</i>{cont_note}"
             )
 
         uploaded_direct = False
@@ -1682,10 +1689,14 @@ class RecordingJob:
         if not uploaded_direct:
             notify_telegram(self.bot_token, self.chat_id, msg, download_url)
 
-        # Mark as notified and uploaded so backup uploader never sends duplicate failure
+        # Only mark the upload as completed when a link actually exists. With no
+        # link the file stays on the runner and uploader.py (the always-on
+        # finalize step) has to retry it: marking it completed made the uploader
+        # skip a 5.5 GB recording that Gofile had timed out on.
         try:
-            (RECORDINGS_DIR / ".upload_completed").write_text("1")
-            (RECORDINGS_DIR / f".notified_{self.identifier}").write_text("1")
+            if download_url:
+                (RECORDINGS_DIR / ".upload_completed").write_text("1")
+                (RECORDINGS_DIR / f".notified_{self.identifier}").write_text("1")
         except Exception:
             pass
 
