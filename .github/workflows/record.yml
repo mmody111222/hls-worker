@@ -69,6 +69,10 @@ jobs:
           pip install -r requirements.txt
 
       - name: Process Stream
+        env:
+          # Which attempt this is; recorder.py stays quiet about a CDN block
+          # while another runner is still going to retry it.
+          RETRY_INPUT: ${{ inputs.retry }}
         run: |
           CHAT="$(jq -r '.inputs.chat_id // empty' "$GITHUB_EVENT_PATH")"
           MODEL="$(jq -r '.inputs.model // empty' "$GITHUB_EVENT_PATH")"
