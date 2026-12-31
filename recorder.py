@@ -1574,11 +1574,19 @@ class RecordingJob:
                 err_reason = "تعذر سحب البث أو انتهى سريعاً"
 
             logger.warning(f"Recording for {self.identifier} on {platform_name} ended without file: {err_reason}")
-            notify_telegram(
-                self.bot_token,
-                self.chat_id,
-                f"⚠️ <b>تنبيه التسجيل ({platform_name}):</b>\n\n👤 الحساب: <code>{self.identifier}</code>\n❌ <b>الحالة:</b> {err_reason}.\n\n💡 <b>الحل التلقائي:</b> استخدم أمر المراقبة <code>/watch {self.identifier}</code> وسيسجل البوت تلقائياً أول ما يبدأ البث العام المجاني!",
-            )
+            # A CDN block is retried on a fresh runner (see record.yml). Sending
+            # "failed" while a retry is already recording is a false alarm, so
+            # only the last attempt alerts him.
+            _retry_raw = (os.getenv("RETRY_INPUT") or "").strip()
+            _retry_no = int(_retry_raw) if _retry_raw.isdigit() else 0
+            if err_reason.startswith("تم حظر الاتصال") and _retry_no < 2:
+                logger.info(f"CDN block on attempt {_retry_no + 1}; a fresh runner retries, so no Telegram alert.")
+            else:
+                notify_telegram(
+                    self.bot_token,
+                    self.chat_id,
+                    f"⚠️ <b>تنبيه التسجيل ({platform_name}):</b>\n\n👤 الحساب: <code>{self.identifier}</code>\n❌ <b>الحالة:</b> {err_reason}.\n\n💡 <b>الحل التلقائي:</b> استخدم أمر المراقبة <code>/watch {self.identifier}</code> وسيسجل البوت تلقائياً أول ما يبدأ البث العام المجاني!",
+                )
             try:
                 notified_file = RECORDINGS_DIR / f".notified_{self.identifier}"
                 notified_file.write_text("1")
