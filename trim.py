@@ -38,6 +38,46 @@ def normalize_video_url(url: str) -> str:
     return clean
 
 
+def parse_timestamp_seconds(ts: str) -> Optional[float]:
+    """Parses 'mm:ss', 'hh:mm:ss' or plain seconds into a float number of seconds."""
+    s = str(ts).strip().replace(",", ".")
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 3:
+            return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return float(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 1:
+            return float(parts[0])
+    except ValueError:
+        return None
+    return None
+
+
+def probe_duration(file_path: Path) -> Optional[float]:
+    """Reads the real duration of a produced file with ffprobe."""
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(file_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return float(res.stdout.strip())
+    except Exception as e:
+        logger.warning(f"ffprobe could not read the duration: {e}")
+    return None
+
+
 def upload_to_pixeldrain(file_path: Path, api_key: str = "") -> Optional[str]:
     key = (api_key or os.getenv("PIXELDRAIN_API_KEY", "")).strip()
     if not key:
@@ -181,13 +221,27 @@ def trim_video(url: str, start: str, end: str, chat_id: int | str, bot_token: st
 
     logger.info(f"Trimming {direct_url} from {start} to {end} -> {output_path}")
 
-    # First attempt: Fast stream copy
+    # Expected length of the cut, when both timestamps are readable.
+    start_sec = parse_timestamp_seconds(start)
+    end_sec = parse_timestamp_seconds(end)
+    expected = None
+    if start_sec is not None and end_sec is not None and end_sec > start_sec:
+        expected = end_sec - start_sec
+
+    # First attempt: Fast stream copy. A copy can only start on a keyframe, so the
+    # cut can begin earlier than asked and run longer than asked; the duration is
+    # checked below and the clip is re-encoded when the copy missed.
+    if expected is not None:
+        stop_args = ["-t", f"{expected:.3f}"]
+    else:
+        stop_args = ["-to", str(end)]
+
     cmd_fast = [
         "ffmpeg",
         "-y",
         "-ss", str(start),
-        "-to", str(end),
         "-i", direct_url,
+        *stop_args,
         "-c", "copy",
         "-avoid_negative_ts", "make_zero",
         str(output_path),
@@ -201,15 +255,22 @@ def trim_video(url: str, start: str, end: str, chat_id: int | str, bot_token: st
     except Exception as e:
         logger.warning(f"Fast trim copy failed: {e}")
 
-    # Second attempt: Transcode if copy failed or output was empty
+    if success and expected is not None:
+        copy_duration = probe_duration(output_path)
+        logger.info(f"Stream copy produced {copy_duration}s, asked for {expected:.2f}s")
+        if copy_duration is None or copy_duration > expected + 0.4:
+            logger.info("Stream copy started on an earlier keyframe; re-encoding for an exact cut.")
+            success = False
+
+    # Second attempt: Transcode when the copy failed, was empty, or cut the wrong length.
     if not success:
         logger.info("Retrying with re-encode...")
         cmd_transcode = [
             "ffmpeg",
             "-y",
             "-ss", str(start),
-            "-to", str(end),
             "-i", direct_url,
+            *stop_args,
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "23",
@@ -234,26 +295,30 @@ def trim_video(url: str, start: str, end: str, chat_id: int | str, bot_token: st
     size_bytes = output_path.stat().st_size
     size_mb = size_bytes / (1024 * 1024)
     size_str = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
-
-    logger.info(f"Trim completed: {size_str}, uploading...")
-    download_url = upload_to_pixeldrain(output_path) or upload_to_gofile(output_path)
+    final_duration = probe_duration(output_path)
+    duration_str = f"{final_duration:.2f} ثانية" if final_duration else ""
 
     caption = (
         f"✂️ <b>تم قص الفيديو بنجاح!</b>\n\n"
         f"⏱️ <b>المقطع:</b> من <code>{start}</code> إلى <code>{end}</code>\n"
-        f"📦 <b>الحجم:</b> {size_str}\n"
+        + (f"🎬 <b>مدة المقطع:</b> {duration_str}\n" if duration_str else "")
+        + f"📦 <b>الحجم:</b> {size_str}\n"
     )
-    if download_url:
-        caption += f"🔗 <b>الرابط المباشر:</b>\n{download_url}"
 
-    # Try direct Telegram upload first if <= 50MB
+    # Direct Telegram upload first: most clips fit, and an upload to a public host
+    # is only needed when the file is too big or Telegram refused it.
     uploaded_direct = False
     if size_bytes <= 50 * 1024 * 1024:
         uploaded_direct = send_telegram_video(bot_token, chat_id, output_path, caption)
 
-    # Fallback to message with download link if direct upload didn't happen
     if not uploaded_direct:
+        logger.info(f"Direct Telegram send failed or the clip is {size_str}; uploading a download link...")
+        download_url = upload_to_pixeldrain(output_path) or upload_to_gofile(output_path)
+        if download_url:
+            caption += f"🔗 <b>الرابط المباشر:</b>\n{download_url}"
         notify_telegram(bot_token, chat_id, caption, download_url)
+
+    logger.info(f"Trim completed: {size_str}, {duration_str or 'duration unknown'}")
 
     try:
         output_path.unlink()
