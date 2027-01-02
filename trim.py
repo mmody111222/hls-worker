@@ -28,6 +28,44 @@ RECORDINGS_DIR = MEDIA_DIR / "recordings"
 RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def resolve_turbo_cr(url: str) -> Optional[str]:
+    """turbo.cr viewer/embed page -> its signed direct file URL.
+
+    The page prints a plain CDN link, but the CDN answers that one with 403; the
+    playable URL is signed and comes from the site's own /api/sign endpoint. No
+    account or captcha is involved, so the bot can ask for it directly.
+    """
+    match = re.search(r"turbo\.cr/(?:v|embed|d)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        return None
+    video_id = match.group(1)
+    try:
+        request = urllib.request.Request(
+            f"https://turbo.cr/api/sign?v={video_id}",
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "application/json",
+                "Referer": f"https://turbo.cr/embed/{video_id}",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=25) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+        signed = str(payload.get("url") or "").strip()
+        if payload.get("success") and signed.startswith("http"):
+            logger.info("turbo.cr link resolved to its signed direct url")
+            return signed
+        logger.warning(f"turbo.cr did not sign {video_id}: {payload.get('error') or 'no url'}")
+    except Exception as e:  # noqa: BLE001 - the caller falls back to the raw url
+        logger.warning(f"turbo.cr sign request failed: {e}")
+    return None
+
+
 def normalize_video_url(url: str) -> str:
     """Converts viewing URLs (like Pixeldrain viewer) to direct media stream URLs."""
     clean = url.strip()
@@ -35,6 +73,10 @@ def normalize_video_url(url: str) -> str:
     pd_match = re.search(r"pixeldrain\.com/u/([a-zA-Z0-9_-]+)", clean)
     if pd_match:
         return f"https://pixeldrain.com/api/file/{pd_match.group(1)}"
+    # turbo.cr: https://turbo.cr/v/{id} is a viewer page, not a stream.
+    turbo = resolve_turbo_cr(clean)
+    if turbo:
+        return turbo
     return clean
 
 
@@ -249,7 +291,9 @@ def trim_video(url: str, start: str, end: str, chat_id: int | str, bot_token: st
 
     success = False
     try:
-        res = subprocess.run(cmd_fast, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        res = subprocess.run(cmd_fast, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180)
+        if res.returncode != 0:
+            logger.warning(f"ffmpeg copy failed ({res.returncode}): {(res.stderr or '')[-300:].strip()}")
         if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 20 * 1024:
             success = True
     except Exception as e:
@@ -278,7 +322,9 @@ def trim_video(url: str, start: str, end: str, chat_id: int | str, bot_token: st
             str(output_path),
         ]
         try:
-            res = subprocess.run(cmd_transcode, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            res = subprocess.run(cmd_transcode, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
+            if res.returncode != 0:
+                logger.warning(f"ffmpeg re-encode failed ({res.returncode}): {(res.stderr or '')[-300:].strip()}")
             if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 20 * 1024:
                 success = True
         except Exception as e:
